@@ -1,7 +1,7 @@
 """
-src/client.py - Edge Node Flower NumPyClient with RTX 4060 Hardware Acceleration
+src/client.py - Edge Node Flower NumPyClient with RTX 4060 Acceleration & Opacus DP-SGD
 Project: Decentralized Privacy-Preserving Intrusion Detection System (IDS)
-Dataset: data/processed/client_{1,2,3}_train.parquet (78 features, binary labels)
+Dataset: data/processed/client_{1,2,3}_train.parquet (CICIDS2017 standardized flows)
 Hardware Target: NVIDIA GeForce RTX 4060 Laptop GPU (8GB VRAM, CUDA 12.4)
 """
 
@@ -23,14 +23,26 @@ from torch.utils.data import DataLoader, Dataset, random_split
 
 try:
     from src.model import IDSModel, clear_vram, get_device, get_parameters, set_parameters
+    from src.privacy import (
+        DPConfig,
+        attach_privacy_engine,
+        compute_privacy_budget,
+        unwrap_model,
+    )
 except ImportError:
     from model import IDSModel, clear_vram, get_device, get_parameters, set_parameters
+    from privacy import (
+        DPConfig,
+        attach_privacy_engine,
+        compute_privacy_budget,
+        unwrap_model,
+    )
 
 
 class ParquetFlowDataset(Dataset):
     """
     Memory-efficient PyTorch Dataset for preprocessed CICIDS2017 parquet partitions.
-    Loads standardized float32 features and int64 labels into contiguous tensors.
+    Loads standardized float32 features and int64 labels into writable contiguous tensors.
     """
 
     def __init__(self, parquet_path: str | Path, label_col: Optional[str] = None) -> None:
@@ -39,23 +51,24 @@ class ParquetFlowDataset(Dataset):
 
         if label_col is None:
             candidates = [
-                col for col in df.columns if col.strip().lower() in ("label", "attack", "target", "class")
+                col
+                for col in df.columns
+                if col.strip().lower() in ("label", "attack", "target", "class")
             ]
             label_col = candidates[0] if candidates else df.columns[-1]
 
         feature_cols = [col for col in df.columns if col != label_col]
 
-        # Contiguous float32 / int64 arrays avoid runtime casting overhead on GPU
-        self.features = torch.from_numpy(
-            np.ascontiguousarray(df[feature_cols].to_numpy(dtype=np.float32))
-        )
-        self.labels = torch.from_numpy(
-            np.ascontiguousarray(df[label_col].to_numpy(dtype=np.int64))
-        )
+        # Writable, contiguous arrays eliminate PyTorch non-writable warnings and GPU copy overhead
+        features_np = np.ascontiguousarray(df[feature_cols].to_numpy(dtype=np.float32)).copy()
+        labels_np = np.ascontiguousarray(df[label_col].to_numpy(dtype=np.int64)).copy()
+
+        self.features = torch.from_numpy(features_np)
+        self.labels = torch.from_numpy(labels_np)
         self.input_dim = int(self.features.shape[1])
         self.num_classes = int(torch.unique(self.labels).numel())
 
-        del df
+        del df, features_np, labels_np
         gc.collect()
 
     def __len__(self) -> int:
@@ -74,7 +87,7 @@ def create_data_loaders(
 ) -> Tuple[DataLoader, DataLoader, int, int]:
     """
     Builds pinned-memory DataLoaders optimized for DMA host-to-GPU transfers
-    between the AMD Ryzen CPU and NVIDIA RTX 4060 GPU.
+    between the CPU and NVIDIA RTX 4060 GPU.
     """
     dataset = ParquetFlowDataset(parquet_path)
     total_len = len(dataset)
@@ -110,8 +123,8 @@ def create_data_loaders(
 
 class IDSEdgeClient(fl.client.NumPyClient):
     """
-    Flower NumPyClient executing local PyTorch training and IDS evaluation
-    on an isolated edge partition with 8GB VRAM memory management.
+    Flower NumPyClient executing local PyTorch training (with optional Opacus DP-SGD)
+    and IDS evaluation on an isolated edge partition with 8GB VRAM memory management.
     """
 
     def __init__(
@@ -119,14 +132,18 @@ class IDSEdgeClient(fl.client.NumPyClient):
         client_id: str,
         train_loader: DataLoader,
         val_loader: DataLoader,
-        input_dim: int = 78,
-        num_classes: int = 2,
+        input_dim: int = 77,
+        num_classes: int = 15,
         device: Optional[torch.device] = None,
+        dp_config: Optional[DPConfig] = None,
+        benign_label: int = 0,
     ) -> None:
         self.client_id = client_id
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.device = device or get_device(prefer_cuda=True)
+        self.dp_config = dp_config or DPConfig(enabled=False)
+        self.benign_label = benign_label
 
         self.model = IDSModel(
             input_dim=input_dim,
@@ -140,52 +157,98 @@ class IDSEdgeClient(fl.client.NumPyClient):
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
 
     def get_parameters(self, config: Dict[str, Scalar]) -> List[np.ndarray]:
-        return get_parameters(self.model)
+        return get_parameters(unwrap_model(self.model))
 
     def fit(
         self, parameters: List[np.ndarray], config: Dict[str, Scalar]
     ) -> Tuple[List[np.ndarray], int, Dict[str, Scalar]]:
-        # 1. Load global server weights onto cuda:0
+        # 1. Load global server weights onto target device
         set_parameters(self.model, parameters)
 
         local_epochs = int(config.get("local_epochs", 2))
         lr = float(config.get("lr", 1e-3))
         optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4)
 
-        self.model.train()
+        # Allow server config to optionally toggle DP, otherwise use client's DPConfig
+        dp_enabled = bool(config.get("dp_enabled", self.dp_config.enabled))
+        round_dp_config = DPConfig(
+            enabled=dp_enabled,
+            noise_multiplier=float(config.get("noise_multiplier", self.dp_config.noise_multiplier)),
+            max_grad_norm=float(config.get("max_grad_norm", self.dp_config.max_grad_norm)),
+            target_delta=float(config.get("target_delta", self.dp_config.target_delta)),
+            secure_mode=self.dp_config.secure_mode,
+        )
+
+        # Opacus per-sample gradient hooks require FP32 (disable FP16 AMP when DP is active)
+        use_amp_this_round = self.use_amp and not round_dp_config.enabled
+        privacy_engine = None
+        train_model: nn.Module = self.model
+        train_loader = self.train_loader
+
         total_loss = 0.0
         correct = 0
         total_samples = 0
+        epsilon = 0.0
 
-        for _epoch in range(local_epochs):
-            for batch_x, batch_y in self.train_loader:
-                batch_x = batch_x.to(self.device, non_blocking=True)
-                batch_y = batch_y.to(self.device, non_blocking=True)
+        try:
+            if round_dp_config.enabled:
+                privacy_engine, train_model, optimizer, train_loader = attach_privacy_engine(
+                    model=self.model,
+                    optimizer=optimizer,
+                    data_loader=self.train_loader,
+                    dp_config=round_dp_config,
+                )
 
-                optimizer.zero_grad(set_to_none=True)
+            train_model.train()
 
-                with torch.amp.autocast("cuda", enabled=self.use_amp):
-                    logits = self.model(batch_x)
-                    loss = self.criterion(logits, batch_y)
+            for _epoch in range(local_epochs):
+                for batch_x, batch_y in train_loader:
+                    # Poisson sampling in Opacus can occasionally yield an empty batch
+                    if batch_x.size(0) == 0:
+                        continue
 
-                self.scaler.scale(loss).backward()
-                self.scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
-                self.scaler.step(optimizer)
-                self.scaler.update()
+                    batch_x = batch_x.to(self.device, non_blocking=True)
+                    batch_y = batch_y.to(self.device, non_blocking=True)
 
-                batch_size = batch_x.size(0)
-                total_loss += float(loss.item()) * batch_size
-                preds = torch.argmax(logits, dim=1)
-                correct += int((preds == batch_y).sum().item())
-                total_samples += batch_size
+                    optimizer.zero_grad(set_to_none=True)
+
+                    if use_amp_this_round:
+                        with torch.amp.autocast("cuda", enabled=True):
+                            logits = train_model(batch_x)
+                            loss = self.criterion(logits, batch_y)
+                        self.scaler.scale(loss).backward()
+                        self.scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(train_model.parameters(), max_norm=1.0)
+                        self.scaler.step(optimizer)
+                        self.scaler.update()
+                    else:
+                        logits = train_model(batch_x)
+                        loss = self.criterion(logits, batch_y)
+                        loss.backward()
+                        if not round_dp_config.enabled:
+                            torch.nn.utils.clip_grad_norm_(train_model.parameters(), max_norm=1.0)
+                        optimizer.step()  # Opacus clips per-sample grads & injects noise here
+
+                    batch_size = batch_x.size(0)
+                    total_loss += float(loss.item()) * batch_size
+                    preds = torch.argmax(logits, dim=1)
+                    correct += int((preds == batch_y).sum().item())
+                    total_samples += batch_size
+
+            if privacy_engine is not None:
+                epsilon = compute_privacy_budget(privacy_engine, round_dp_config.target_delta)
+
+            # 2. Extract updated CPU NumPy weights from the unwrapped base model
+            updated_weights = get_parameters(unwrap_model(train_model))
+
+        finally:
+            # Always strip Opacus hooks so self.model stays clean for evaluate() and next round
+            if hasattr(train_model, "remove_hooks"):
+                train_model.remove_hooks()
+            clear_vram(self.device)
 
         avg_loss = total_loss / max(1, total_samples)
         accuracy = correct / max(1, total_samples)
-
-        # 2. Extract updated CPU NumPy weights and free 8GB VRAM cache
-        updated_weights = get_parameters(self.model)
-        clear_vram(self.device)
 
         return (
             updated_weights,
@@ -194,6 +257,8 @@ class IDSEdgeClient(fl.client.NumPyClient):
                 "client_id": self.client_id,
                 "train_loss": float(avg_loss),
                 "train_accuracy": float(accuracy),
+                "dp_enabled": bool(round_dp_config.enabled),
+                "epsilon": float(epsilon),
             },
         )
 
@@ -231,10 +296,11 @@ class IDSEdgeClient(fl.client.NumPyClient):
         precision = float(precision_score(y_true, y_pred, average="macro", zero_division=0))
         recall_tpr = float(recall_score(y_true, y_pred, average="macro", zero_division=0))
 
-        fpr = 0.0
-        if len(np.unique(y_true)) <= 2:
-            tn, fp, _fn, _tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-            fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0
+        # Binary Benign-vs-Attack FPR (works for both 2-class and 15-class CICIDS2017)
+        y_true_bin = (y_true != self.benign_label).astype(np.int64)
+        y_pred_bin = (y_pred != self.benign_label).astype(np.int64)
+        tn, fp, _fn, _tp = confusion_matrix(y_true_bin, y_pred_bin, labels=[0, 1]).ravel()
+        fpr = float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0
 
         clear_vram(self.device)
 
@@ -268,10 +334,30 @@ def main() -> None:
         help="Flower server gRPC address",
     )
     parser.add_argument("--batch-size", type=int, default=1024, help="Training batch size")
+    parser.add_argument("--benign-label", type=int, default=0, help="Integer label ID for Benign traffic")
+    parser.add_argument("--dp", action="store_true", help="Enable Meta Opacus DP-SGD training")
+    parser.add_argument(
+        "--noise-multiplier",
+        type=float,
+        default=0.8,
+        help="DP-SGD Gaussian noise multiplier sigma (default: 0.8)",
+    )
+    parser.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=1.0,
+        help="DP-SGD per-sample gradient clipping norm C (default: 1.0)",
+    )
+    parser.add_argument(
+        "--target-delta",
+        type=float,
+        default=1e-5,
+        help="DP-SGD target delta for epsilon accounting (default: 1e-5)",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run 1 local fit + evaluate cycle on cuda:0 without connecting to a Flower server",
+        help="Run 1 local fit + evaluate cycle on GPU without connecting to a Flower server",
     )
     args = parser.parse_args()
 
@@ -280,7 +366,19 @@ def main() -> None:
         raise FileNotFoundError(f"Partition file not found: {data_file.resolve()}")
 
     device = get_device(prefer_cuda=True)
-    print(f"[*] Edge Node {args.client_id} | Device: {device} | Loading: {data_file}")
+    dp_config = DPConfig(
+        enabled=args.dp,
+        noise_multiplier=args.noise_multiplier,
+        max_grad_norm=args.max_grad_norm,
+        target_delta=args.target_delta,
+    )
+
+    dp_status = (
+        f"DP-SGD ON (sigma={dp_config.noise_multiplier}, C={dp_config.max_grad_norm}, delta={dp_config.target_delta})"
+        if dp_config.enabled
+        else "DP-SGD OFF"
+    )
+    print(f"[*] Edge Node {args.client_id} | Device: {device} | {dp_status} | Loading: {data_file}")
 
     train_loader, val_loader, input_dim, num_classes = create_data_loaders(
         parquet_path=data_file,
@@ -298,12 +396,16 @@ def main() -> None:
         input_dim=input_dim,
         num_classes=max(2, num_classes),
         device=device,
+        dp_config=dp_config,
+        benign_label=args.benign_label,
     )
 
     if args.dry_run:
         print("[*] Running local dry-run (1 epoch fit + evaluation on GPU)...")
         init_params = client.get_parameters({})
-        updated_params, n_train, train_metrics = client.fit(init_params, {"local_epochs": 1, "lr": 1e-3})
+        updated_params, n_train, train_metrics = client.fit(
+            init_params, {"local_epochs": 1, "lr": 1e-3}
+        )
         val_loss, n_val, val_metrics = client.evaluate(updated_params, {})
         print(f"[OK] Dry-run Fit ({n_train:,} samples): {train_metrics}")
         print(f"[OK] Dry-run Eval ({n_val:,} samples, loss={val_loss:.4f}): {val_metrics}")
