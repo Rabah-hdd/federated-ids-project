@@ -1,0 +1,37 @@
+{
+  "run_name": "exp_dp_custom",
+  "dp_enabled": true,
+  "noise_multiplier": 0.8,
+  "max_grad_norm": 1.0,
+  "target_delta": 1e-05,
+  "input_dim": 77,
+  "num_classes": 15,
+  "rounds": [
+    {
+      "round": 0,
+      "loss": 2.2998873671973192,
+      "accuracy": 0.10366019681823486,
+      "macro_f1": 0.014343503639753343,
+      "weighted_f1": 0.18341018056801464,
+      "macro_precision": 0.062145730097658204,
+      "macro_recall": 0.009137874050613577,
+      "attack_tpr": 0.9479330737911974,
+      "fpr": 0.8787247385349868,
+      "tpr_at_1pct_fpr": 0.3276768997592796,
+      "max_epsilon": 0.0
+    },
+    {
+      "round": 1,
+      "loss": 0.19114953114416228,
+      "accuracy": 0.9697944083567795,
+      "macro_f1": 0.21457963279998246,
+      "weighted_f1": 0.963057181083584,
+      "macro_precision": 0.2581016858035716,
+      "macro_recall": 0.20123653793433088,
+      "attack_tpr": 0.8245118725667925,
+      "fpr": 0.0009103230635405499,
+      "tpr_at_1pct_fpr": 0.8862819103093703,
+      "max_epsilon": 0.6155399987369008
+    }
+  ]
+}

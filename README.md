@@ -1,89 +1,54 @@
 # AEGIS-FL — Federated Privacy-Preserving Intrusion Detection System
 
-A decentralized, privacy-preserving network Intrusion Detection System (IDS) built with **PyTorch**, **Flower (`FedAvg`)**, **Meta Opacus (`DP-SGD`)**, and a **Streamlit + Plotly SOC telemetry console**. Raw network flows remain isolated on edge nodes while model weight updates are aggregated across rounds, paired with client-side Differential Privacy and an interactive console for live simulation, inspection, and 3D visualization.
+A decentralized, privacy-preserving network Intrusion Detection System (IDS) built with **PyTorch**, **Flower (`FedAvg`)**, **Meta Opacus (`DP-SGD`)**, and a **Streamlit + Plotly SOC telemetry console**. Raw network flows remain isolated on edge nodes while model weights are aggregated across federated rounds with client-side Differential Privacy.
 
-## Key Capabilities
+## Key Features
 
-* **Federated Orchestration (`Flower FedAvg`):** Supports both standalone multi-process gRPC execution (`--mode server`) and single-command simulation (`--mode simulation`) across partitioned edge datasets without exporting raw traffic.
-* **Opacus-Compatible Neural Architecture (`src/model.py`):** Tabular MLP (`77 -> 128 -> 64 -> 15`) using `LayerNorm` and non-inplace `ReLU` so per-sample gradient hooks work cleanly without `BatchNorm` cross-sample leakage.
-* **Local Differential Privacy (`src/privacy.py` & `src/client.py`):** Integrates `DP-SGD` (per-sample gradient clipping `C`, Gaussian noise multiplier `sigma`, Rényi-DP `epsilon` accounting at `delta = 1e-5`), automatic hook cleanup via `try/finally`, state-dict unwrapping, and automatic FP32 switching (disabling AMP when DP is active).
-* **Checkpointing & Experiment Logging (`src/server.py`):** Saves best global checkpoints to `checkpoints/<run_name>_best.pt` and round-by-round telemetry to `results/<run_name>_history.json`, including accuracy, loss, weighted/macro F1, attack recall (TPR), FPR, TPR @ 1% FPR, and per-round `epsilon`.
-* **SOC Telemetry & Simulation Console (`src/dashboard.py`):**
-  * Dual **Dark** and **Light** themes with inline SVG symbols and high-contrast axes.
-  * Executive KPI cards with round-history SVG sparklines, 360-degree SLA ring gauges, 6-axis security radar, and automated privacy/threat advisories.
-  * Interactive 3D plots: **3D Federated Convergence Trajectory**, **3D PCA Traffic Feature Space**, and **3D Federated Network Topology**.
-  * **Real-Time Simulation Runner** with live progress bar, live KPIs, live accuracy/loss charts, and streamed logs.
-  * **Live Packet Inspector** for sampling benign/attack flows, injecting specific classes, tuning alert thresholds, and running batch CSV/Parquet scans.
+* **Leak-Free Data Pipeline (`src/data_pipeline.py`):** Performs stratified 80/20 train/test splitting *before* fitting `StandardScaler` to eliminate test-set leakage, persists `preprocessors.joblib` and a global `schema.json` contract (`input_dim`, `num_classes`, explicit `BENIGN` label ID), and supports both **IID** and **Non-IID (Dirichlet)** client partitioning.
+* **Cumulative Differential Privacy (`src/privacy.py` & `src/client.py`):** Integrates Meta Opacus `DP-SGD` (per-sample gradient clipping `C`, Gaussian noise `sigma`, Poisson sampling) with a **stateful Rényi-DP (RDP) accountant** persisted across rounds so reported `epsilon` tracks true cumulative privacy spend.
+* **Imbalance-Aware Edge Training (`src/client.py`):** Uses square-root smoothed, capped class weights in `CrossEntropyLoss` to improve minority-class Macro-F1 on CICIDS2017 without destabilizing DP-SGD gradients, alongside seeded `DataLoader`s and automatic FP32 switching under DP.
+* **Safe Checkpointing & Local-First Server (`src/server.py`):** Defaults to `127.0.0.1:8080`, enforces the global `schema.json` contract across server and clients, saves tensors-only checkpoints (`checkpoints/<run>_best.pt`, compatible with `torch.load(..., weights_only=True)`) with sidecar `.meta.json` files, and logs round-by-round telemetry to `results/<run>_history.json`.
+* **SOC Telemetry & Live Simulation Console (`src/dashboard.py`):** Dual Dark/Light theme dashboard with KPI sparklines, 360-degree SLA ring gauges, 6-axis security radar, 3D convergence & PCA flow space plots, live packet inspector, and a real-time simulation runner.
 
 ## Repository Structure
 
 ```text
 federated-ids-project/
-├── checkpoints/               # Best saved global models (*.pt, gitignored)
+├── checkpoints/               # Tensors-only best models (*.pt) + *.meta.json (gitignored)
 ├── data/
-│   └── processed/             # client_{1,2,3}_train.parquet & global_test.parquet
+│   ├── raw/                   # Raw UNB CICIDS2017 daily parquet files (gitignored)
+│   └── processed/             # client_{1,2,3}_train.parquet, global_test.parquet, schema.json
 ├── results/                   # Per-run JSON telemetry logs (*_history.json)
 ├── src/
-│   ├── client.py              # Flower NumPyClient, ParquetFlowDataset, Opacus DP-SGD loop
-│   ├── dashboard.py           # Streamlit + Plotly SOC console & real-time runner
-│   ├── model.py               # IDSModel MLP, parameter helpers, VRAM cleanup
-│   ├── privacy.py             # DPConfig, ModuleValidator, PrivacyEngine wrapper & unwrap
-│   └── server.py              # FedAvg strategy, checkpointing, JSON export, simulation/gRPC
-├── .gitignore
+│   ├── data_pipeline.py       # Leak-free scaling, schema contract & IID/Dirichlet partitioning
+│   ├── model.py               # Opacus-safe IDSModel MLP (LayerNorm + non-inplace ReLU)
+│   ├── privacy.py             # DPConfig, ModuleValidator, stateful RDP accountant helpers
+│   ├── client.py              # Flower NumPyClient, class-weighted loss, cumulative DP-SGD
+│   ├── server.py              # FedAvg strategy, safe checkpointing, gRPC & simulation modes
+│   └── dashboard.py           # Streamlit + Plotly SOC console & real-time runner
+├── tests/                     # Unit & regression tests
+├── requirements.txt
+├── LICENSE
 └── README.md
 
 
-
-
-
-
-Dataset & Hardware Profile
-
-    Dataset: UNB CICIDS2017 (2,313,810 flows, 77 standardized features, 15 classes; global test split of 462,762 flows).
-
-    Reference Hardware: Tested on Ubuntu with an NVIDIA GeForce RTX 4060 Laptop GPU (8 GB VRAM, CUDA 12.4) and Python 3.12 inside .venv.
-
-Setup
-Bash
-
-cd ~/federated-ids-project
+# 1. Create virtual environment & install dependencies
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install torch flwr opacus streamlit plotly scikit-learn pandas pyarrow numpy
+pip install -r requirements.txt
 
-Usage
-1. Verify Opacus DP-SGD & Client Dry-Run
-Bash
+# 2. Run leak-free preprocessing & partitioning (IID or Dirichlet Non-IID)
+python3.12 src/data_pipeline.py --partition iid
+# Optional Non-IID: python3.12 src/data_pipeline.py --partition dirichlet --alpha 0.5
 
+# 3. Verify cumulative DP-SGD accounting
 python3.12 src/privacy.py
 python3.12 src/client.py --client-id 1 --dry-run --dp --noise-multiplier 0.8 --max-grad-norm 1.0
 
-2. Run Federated Experiments (Simulation Mode)
-Bash
-
-# Baseline (no DP)
+# 4. Run Federated Simulations (Baseline vs. DP-SGD)
 python3.12 src/server.py --mode simulation --rounds 5 --run-name baseline
-
-# Differential Privacy (DP-SGD)
 python3.12 src/server.py --mode simulation --rounds 5 --dp --noise-multiplier 0.8 --max-grad-norm 1.0 --run-name dp_sgd
 
-3. Run Standalone Multi-Process gRPC Mode
-
-Terminal 1 (Server):
-Bash
-
-python3.12 src/server.py --mode server --rounds 5 --run-name grpc_baseline
-
-Terminals 2–4 (Clients):
-Bash
-
-source .venv/bin/activate
-python3.12 src/client.py --client-id 1
-python3.12 src/client.py --client-id 2
-python3.12 src/client.py --client-id 3
-
-4. Launch the SOC Dashboard
-Bash
-
+# 5. Launch the SOC Telemetry Dashboard
 streamlit run src/dashboard.py

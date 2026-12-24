@@ -10,3 +10,13 @@ data/
 
 # OS generated files
 .DS_Store
+
+# Checkpoints, raw/processed data & DP runtime state
+checkpoints/
+results/.dp_state/
+data/raw/
+data/processed/*.parquet
+data/processed/*.joblib
+.venv/
+__pycache__/
+.agents/

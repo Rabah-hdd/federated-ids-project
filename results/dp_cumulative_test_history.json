@@ -1,0 +1,69 @@
+{
+  "run_name": "dp_cumulative_test",
+  "dp_enabled": true,
+  "noise_multiplier": 0.8,
+  "max_grad_norm": 1.0,
+  "target_delta": 1e-05,
+  "input_dim": 77,
+  "num_classes": 15,
+  "benign_label": 0,
+  "partition_mode": "iid",
+  "rounds": [
+    {
+      "round": 0,
+      "loss": 3.287931409468798,
+      "accuracy": 0.04994576045569861,
+      "macro_f1": 0.012521565070833188,
+      "weighted_f1": 0.05936502983018407,
+      "macro_precision": 0.06773125805308164,
+      "macro_recall": 0.06717847464031262,
+      "attack_tpr": 0.989197301554281,
+      "fpr": 0.9659336880221714,
+      "tpr_at_1pct_fpr": 0.0017831139112603643,
+      "max_epsilon": 0.0,
+      "avg_epsilon": 0.0
+    },
+    {
+      "round": 1,
+      "loss": 0.1827570584789928,
+      "accuracy": 0.9702460444029545,
+      "macro_f1": 0.21456669824201047,
+      "weighted_f1": 0.9635159798334685,
+      "macro_precision": 0.2589337992805512,
+      "macro_recall": 0.20161711719489633,
+      "attack_tpr": 0.8284644417367529,
+      "fpr": 0.0011025023769546658,
+      "tpr_at_1pct_fpr": 0.8999673095782935,
+      "max_epsilon": 1.386564695376292,
+      "avg_epsilon": 1.3865646953762922
+    },
+    {
+      "round": 2,
+      "loss": 0.15061299371432957,
+      "accuracy": 0.9750195564890808,
+      "macro_f1": 0.28051703583951537,
+      "weighted_f1": 0.9700585863415268,
+      "macro_precision": 0.31348608365974767,
+      "macro_recall": 0.25990137231154364,
+      "attack_tpr": 0.8516449225831377,
+      "fpr": 0.001438816175429369,
+      "tpr_at_1pct_fpr": 0.9034889595530328,
+      "max_epsilon": 1.4774095206898465,
+      "avg_epsilon": 1.4774095206898465
+    },
+    {
+      "round": 3,
+      "loss": 0.13153201711090962,
+      "accuracy": 0.977400910187094,
+      "macro_f1": 0.2943770612877991,
+      "weighted_f1": 0.9727101374533687,
+      "macro_precision": 0.31361212538243527,
+      "macro_recall": 0.2798562814149327,
+      "attack_tpr": 0.8624921988766382,
+      "fpr": 0.000968482592600085,
+      "tpr_at_1pct_fpr": 0.9295075633748403,
+      "max_epsilon": 1.5552458726500396,
+      "avg_epsilon": 1.5552458726500396
+    }
+  ]
+}
